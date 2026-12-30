@@ -1,26 +1,21 @@
-# Managing Secrets and Environment Variables
+# Using a workspace secret
 
-You can read and write secrets that will be available to your apps.
+Create a secret named `FOO` in the workspace where you run the example. This command uses a sample value.
 
-To create a secret, use the Beam CLI:
-
-```python
-beam secret create [KEY] [VALUE]
+```sh
+beam secret create FOO bar
+python app.py
 ```
 
-Once the secret is created, it can be accessed as an environment variable:
+The function reads `FOO` from its environment and returns whether it has a value. The example prints `Secret loaded` on success and keeps the secret out of the response and logs.
 
 ```python
 import os
-from beam import function
 
-os.environ["FOO"] = "bar"
+from beam import function
 
 
 @function(secrets=["FOO"])
 def handler():
-    import os
-
-    my_secret = os.environ["FOO"]
-    return f"secret {my_secret}"
+    return bool(os.environ["FOO"])
 ```
