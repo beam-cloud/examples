@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from tests.metrics import Timings, collect, run_url
+from tests.metrics import Timings, collect
 
 
 def response(**body):
@@ -127,18 +127,3 @@ class TestMetrics(unittest.TestCase):
         del os.environ["BEAM_AUTH_TOKEN"]
         self.assertEqual(collect(["a"]).by_task, {})
         request.assert_not_called()
-
-    def test_run_link_requires_valid_ids(self, request):
-        task = "00000000-0000-0000-0000-000000000001"
-        app = "00000000-0000-0000-0000-000000000002"
-        deployment = "00000000-0000-0000-0000-000000000003"
-        request.side_effect = [
-            response(app={"id": app}, deployment={"id": deployment}),
-            response(app={"id": "invalid"}, deployment={"id": deployment}),
-        ]
-        with patch.dict(os.environ, TASK_ID=task):
-            self.assertEqual(
-                run_url(),
-                f"https://platform.stage.beam.cloud/apps/{app}/deployment/{deployment}/tasks/{task}",
-            )
-            self.assertIsNone(run_url())

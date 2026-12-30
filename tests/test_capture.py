@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+import requests
 from requests.structures import CaseInsensitiveDict
 
 from tests import light_test as suite
@@ -52,3 +53,48 @@ class TestTaskCapture(unittest.TestCase):
                 get.return_value.json.return_value = {"status": "COMPLETE"}
                 suite.test_task_queue()
         self.assertEqual(ids, [endpoint, queue])
+
+
+class TestSafeFailure(unittest.TestCase):
+    def test_http_status_and_timeouts(self):
+        response = Mock(status_code=502)
+        error = requests.HTTPError("https://example.com/?token=private", response=response)
+        self.assertEqual(suite.describe_failure(error), "HTTP 502")
+        response.status_code = "private"
+        self.assertEqual(suite.describe_failure(error), "HTTP request failed")
+        for exc in (requests.Timeout("private"), suite.subprocess.TimeoutExpired("private", 600)):
+            self.assertIn("timed out", suite.describe_failure(exc).lower())
+            self.assertNotIn("private", suite.describe_failure(exc))
+
+    @patch.dict(os.environ, BEAM_AUTH_TOKEN="sample")
+    @patch.object(suite.subprocess, "run")
+    def test_cli_reason_uses_fixed_labels(self, run):
+        run.return_value = Mock(
+            returncode=2, stderr="ModuleNotFoundError: No module named 'private'"
+        )
+        with self.assertRaises(RuntimeError) as error:
+            suite._run("functions", "app.py")
+        detail = suite.describe_failure(error.exception)
+        self.assertIn("missing dependency", detail)
+        self.assertIn("exit 2", detail)
+        self.assertNotIn("private", detail)
+
+    def test_checks_do_not_include_actual_output_or_unknown_exception_text(self):
+        with (
+            patch.object(suite, "_run", return_value="private"),
+            self.assertRaises(RuntimeError) as err,
+        ):
+            suite.test_outputs()
+        self.assertEqual(suite.describe_failure(err.exception), "Missing saved output ID")
+        for exc in (AssertionError("private"), RuntimeError("private"), KeyError("private")):
+            self.assertNotIn("private", suite.describe_failure(exc))
+
+    @patch.dict(os.environ, BEAM_AUTH_TOKEN="sample")
+    @patch.object(suite, "_deployment")
+    @patch.object(suite, "_invoke", return_value={"task_id": str(uuid4())})
+    @patch.object(suite.requests, "get")
+    def test_untrusted_queue_status(self, get, invoke, deploy):
+        get.return_value.json.return_value = {"status": "private"}
+        with self.assertRaises(RuntimeError) as error:
+            suite.test_task_queue()
+        self.assertEqual(suite.describe_failure(error.exception), "Unexpected queue task status")

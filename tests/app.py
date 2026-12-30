@@ -34,14 +34,12 @@ def run_case(name, test):
         except SkipTest as exc:
             status, detail = "skip", str(exc)
         except Exception as exc:
-            # Request exceptions can include signed URLs. Only our own errors are safe to print.
-            detail = str(exc) if type(exc) in (RuntimeError, AssertionError, TimeoutError) else ""
-            status, detail = "fail", f"{type(exc).__name__} {detail}"
+            status, detail = "fail", light_test.describe_failure(exc)
         else:
             status, detail = "pass", ""
     ms = round((time.monotonic() - before) * 1000)
     print(f"{status.upper()} {name} ({ms / 1000:.1f}s) {detail}".rstrip(), flush=True)
-    return report.Result(name, status, ms, task_ids)
+    return report.Result(name, status, ms, task_ids, detail)
 
 
 @schedule(
@@ -83,8 +81,8 @@ def run_tests():
     for result in results:
         samples = [timings.by_task.get(task, {}) for task in result.task_ids]
         if samples:
-            print(f"S2 {result.name} {json.dumps(samples)}", flush=True)
-    message = report.build(results, elapsed_ms, timings, metrics.run_url())
+            print(f"Timing {result.name} {json.dumps(samples)}", flush=True)
+    message = report.build(results, elapsed_ms, timings)
     print(message["text"], flush=True)
     response = WebhookClient(os.environ["SLACK_WEBHOOK_URL"]).send(**message)
     if response.status_code != 200:

@@ -20,6 +20,7 @@ class Result:
     status: str
     ms: int
     task_ids: list[str]
+    detail: str = ""
 
     @property
     def label(self):
@@ -114,22 +115,39 @@ def _startup(active, timings):
     )
 
 
-def _phases(timings):
-    # Stage medians can overlap. They aren't components to add up to startup.
-    phases = []
-    for key, label in (
-        ("scheduling_ms", "Scheduling"),
-        ("image_ms", "Image"),
-        ("runtime_ms", "Runtime"),
-        ("runner_ms", "Runner"),
-    ):
-        if values := timings.values(key):
-            phases.append(f"{label} {_duration(median(values))}")
+def _table(results, timings, baselines):
+    """Keep names and totals on the left so they stay together on narrow screens."""
+    columns = [
+        ("Queue", "scheduling_ms"),
+        ("Image", "image_ms"),
+        ("Start", "startup_ms"),
+        ("Exec", "runner_ms"),
+    ]
+    width = max(len(r.name) for r in results)
+    delta = "     Δ" if baselines else ""
+    rows = [
+        f"  {'Test':<{width}}  Total{delta} Tasks" + "".join(f"{name:>6}" for name, _ in columns)
+    ]
+    for result in results:
+        if result.status == "skip":
+            rows.append(f"– {result.name:<{width}}   SKIP  {result.detail}")
+            continue
+        mark = "✓" if result.status == "pass" else "✗"
+        row = f"{mark} {result.name:<{width}} {result.ms / 1000:5.1f}s"
+        if baselines:
+            base = baselines.get(result.name)
+            diff = f"{(result.ms / base - 1):+.0%}" if base else "—"
+            row += f"{diff:>6}"
+        tasks = [timings.by_task.get(t, {}) for t in result.task_ids]
+        row += f"{len(tasks) or '—':>6}"
+        for _, key in columns:
+            values = [task[key] for task in tasks if key in task]
+            row += f"{round(median(values)) if values else '—':>6}"
+        rows.append(row)
+    return "```\n" + "\n".join(rows) + "\n```"
 
-    return phases
 
-
-def build(results: list[Result], elapsed_ms: int, timings: Timings, url=None, directory=HISTORY):
+def build(results: list[Result], elapsed_ms: int, timings: Timings, directory=HISTORY):
     active = [r for r in results if r.status != "skip"]
     failed = [r for r in active if r.status == "fail"]
     skipped = [r for r in results if r.status == "skip"]
@@ -153,21 +171,15 @@ def build(results: list[Result], elapsed_ms: int, timings: Timings, url=None, di
         baseline = f"Baseline · median of {len(previous)} passing runs"
 
     icon = ":x:" if failed else ":warning:" if changes or not active else ":white_check_mark:"
-    title = f"{icon}  *Staging integration tests*"
-    if url:
-        title += f"    <{url}|View run>"
-    counts = [f"*{passed} passed*"]
+    duration = f"*{_duration(elapsed_ms)}*" + _change(elapsed_ms, baselines.get("suite"))
+    counts = [f"*{passed}/{len(active)} passed*"]
     if failed:
         counts.append(f"*{len(failed)} failed*")
     if skipped:
-        counts.append(
-            f"{len(skipped)} skipped" + (f" ({skipped[0].label})" if len(skipped) == 1 else "")
-        )
-    counts.append(f"*{_duration(elapsed_ms)}*" + _change(elapsed_ms, baselines.get("suite")))
-    summary = "   ·   ".join(counts)
-    lines = [title, summary]
-    if failed:
-        lines.append("*Failed*   " + ", ".join(r.label for r in failed))
+        counts.append(f"{len(skipped)} skipped")
+    lines = [f"{icon}  *Staging integration tests*   ·   {duration}", "   ·   ".join(counts)]
+    for result in failed:
+        lines.append(f":x:  `{result.name}`   {result.detail or 'Failed'}")
     if changes:
         lines.append("*Slower*   " + "   ·   ".join(changes[:2]))
         if len(changes) > 2:
@@ -175,13 +187,35 @@ def build(results: list[Result], elapsed_ms: int, timings: Timings, url=None, di
     percentiles = [
         f"{key} *{_duration(ms)}*" + _change(ms, baselines.get(key)) for key, ms in startup.items()
     ]
-    lines.append("*S2 queue → running*   " + "   ·   ".join([*percentiles, coverage]))
-    context = [baseline]
-    if phases := _phases(timings):
-        context.insert(0, "Medians    " + "   ·   ".join(phases))
+    lines.append("*Timing*   " + "   ·   ".join([coverage, *percentiles]))
+    if startup:
+        worst, label = max(
+            (timings.by_task[t]["startup_ms"], r.label)
+            for r in active
+            for t in r.task_ids
+            if "startup_ms" in timings.by_task.get(t, {})
+        )
+        lines[-1] += f"   ·   max *{_duration(worst)}* ({label})"
+
+    table = _table(results, timings, baselines)
+    legend = "Phases in ms, median per test. Start includes queue and image load. — = unavailable."
+    medians = []
+    for key, label in (
+        ("scheduling_ms", "Queue"),
+        ("image_ms", "Image"),
+        ("runtime_ms", "Runtime"),
+        ("runner_ms", "Exec"),
+    ):
+        if values := timings.values(key):
+            medians.append(f"{label} {_duration(median(values))}")
+    if medians:
+        lines.append("Medians   " + "   ·   ".join(medians))
+    if baselines:
+        baseline = "Δ in total time vs. " + baseline.removeprefix("Baseline · ")
+    context = f"{legend}\n{baseline}"
     return {
-        "text": "\n".join(lines + context),
-        "blocks": [_section("\n".join(lines)), _context("\n".join(context))],
+        "text": "\n".join([*lines, table, context]),
+        "blocks": [_section("\n".join(lines)), _section(table), _context(context)],
         "unfurl_links": False,
         "unfurl_media": False,
     }

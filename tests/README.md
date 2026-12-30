@@ -25,9 +25,18 @@ The runner logs each result, sends one Slack report, and fails the task if any t
 
 ## Reading the Slack report
 
-**View run** opens the staging task. Its logs include each test’s wall time and S2 measurements in milliseconds. The suite timer stops before collecting metrics or posting to Slack.
+The Slack message shows every example by name, with its result, total time and number of child tasks. Failures include a short diagnostic. Skips include a reason. The suite timer stops before collecting metrics or posting to Slack.
 
-The runner reads the workspace’s S2 events through the Beam API using the task IDs returned by each example. Startup uses `scheduler_queue_to_running_ms`, from scheduler queue entry to the container reaching RUNNING. This avoids an earlier event timestamp that can be rounded to whole seconds. Each container counts once, even if several calls share it. Slack shows the median and nearest-rank p95, plus medians for scheduling, image loading, runtime startup and task execution. These spans can overlap. Missing values are omitted.
+Phase columns show the median in milliseconds per test. A dash means the measurement was unavailable. These timings can overlap.
+
+| Column | Meaning |
+| --- | --- |
+| Queue | Scheduler queue entry to worker receipt |
+| Image | Time spent loading the image |
+| Start | Scheduler queue entry to the container reaching RUNNING, including queueing and image load |
+| Exec | Time spent executing the task in the runner |
+
+The runner reads lifecycle events from the workspace API using task IDs returned by each example. Each container counts once for startup, even when calls share it. The summary shows median, nearest-rank p95 and maximum startup times, including the example with the slowest start. The start metric uses `scheduler_queue_to_running_ms` because the first event timestamp can be rounded to whole seconds.
 
 After three passing runs with the same enabled tests, Slack shows changes against the median of up to seven prior passes. Only complete startup samples contribute to startup comparisons. The runner reads up to 30 recent numeric summaries from the private `integration-test-history` volume. Each passing run adds one JSON file.
 

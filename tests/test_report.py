@@ -18,21 +18,27 @@ class TestReport(unittest.TestCase):
         total = containers or len(data)
         rows = [
             Result("test_task_queue", status, ms, [str(i) for i in range(total)]),
-            Result("test_gpu_acceleration", "skip", 0, []),
+            Result("test_gpu_acceleration", "skip", 0, [], "No GPUs in staging"),
         ]
         return build(rows, ms, Timings(data, total, total), directory=self.history, **kwargs)
 
-    def test_compact_success_with_nearest_rank_tail_and_link(self):
-        payload = self.report(starts=range(10, 210, 10), url="https://example.com/run")
+    def test_self_contained_report_with_nearest_rank_tail(self):
+        payload = self.report(starts=range(10, 210, 10))
         text = payload["text"]
-        self.assertIn("<https://example.com/run|View run>", text)
-        self.assertIn("1 skipped (GPU acceleration)", text)
-        self.assertIn("S2 queue → running", text)
+        self.assertNotIn("https://", json.dumps(payload))
+        self.assertNotIn("View run", json.dumps(payload))
+        self.assertNotIn("S2", json.dumps(payload))
+        self.assertIn("1 skipped", text)
+        self.assertIn("test_gpu_acceleration", text)
+        self.assertIn("SKIP  No GPUs in staging", text)
+        self.assertIn("*Timing*", text)
         self.assertIn("p50 *105 ms*", text)
         self.assertIn("p95 *190 ms*", text)
         self.assertIn("Image 0 ms", text)
         self.assertIn("1/3 passing runs", text)
-        self.assertEqual([block["type"] for block in payload["blocks"]], ["section", "context"])
+        self.assertEqual(
+            [block["type"] for block in payload["blocks"]], ["section", "section", "context"]
+        )
         self.assertFalse(payload["unfurl_links"])
         sample = json.loads(next(self.history.iterdir()).read_text())
         self.assertEqual(sample, {"suite": 2500, "test_task_queue": 2500, "p50": 105, "p95": 190})
@@ -69,7 +75,7 @@ class TestReport(unittest.TestCase):
             (self.history / f"timing-v2-{i}.json").write_text(value)
         text = self.report(status="fail")["text"]
         self.assertIn(":x:", text)
-        self.assertIn("*Failed*   task queue", text)
+        self.assertIn(":x:  `test_task_queue`", text)
         self.assertEqual(len(list(self.history.iterdir())), 4)
         self.assertIn("1/3 passing runs", self.report()["text"])
 
@@ -83,3 +89,44 @@ class TestReport(unittest.TestCase):
         text = self.report(4000)["text"]
         self.assertIn("median of 7", text)
         self.assertIn("Task queue 2.5s", text)
+
+    def test_rows_include_names_status_timings_and_failure_reason(self):
+        cases = [
+            Result("test_map", "pass", 2400, ["a", "b"]),
+            Result("test_custom_image", "fail", 3200, ["c"], "HTTP 503"),
+            Result("test_gpu_acceleration", "skip", 0, [], "No GPUs in staging"),
+        ]
+        timings = Timings(
+            {
+                "a": {"startup_ms": 180, "scheduling_ms": 8, "image_ms": 0, "runner_ms": 300},
+                "b": {"startup_ms": 220, "scheduling_ms": 4, "image_ms": 0, "runner_ms": 200},
+                "c": {"startup_ms": 800, "scheduling_ms": 15},
+            },
+            3,
+            3,
+        )
+        payload = build(cases, 5600, timings, directory=self.history)
+        table = payload["blocks"][1]["text"]["text"]
+        self.assertIn(table, payload["text"])
+        self.assertIn("HTTP 503", payload["blocks"][0]["text"]["text"])
+        self.assertIn("max *800 ms* (custom image)", payload["text"])
+        lines = [" ".join(line.split()) for line in table.splitlines()]
+        self.assertIn("✓ test_map 2.4s 2 6 0 200 250", lines)
+        self.assertIn("✗ test_custom_image 3.2s 1 15 — 800 —", lines)
+        self.assertIn("– test_gpu_acceleration SKIP No GPUs in staging", lines)
+        self.assertFalse(list(self.history.iterdir()))
+
+    def test_full_suite_fits_in_one_table_with_deltas(self):
+        from tests import light_test
+
+        names = sorted(name for name in vars(light_test) if name.startswith("test_"))
+        cases = [Result(name, "pass", 5000, []) for name in names]
+        for _ in range(3):
+            build(cases, 70000, Timings(), directory=self.history)
+        cases[0].ms = 6500
+        payload = build(cases, 71500, Timings(), directory=self.history)
+        table = payload["blocks"][1]["text"]["text"]
+        self.assertIn("+30%", table)
+        self.assertLess(len(table), 3000)
+        for name in names:
+            self.assertEqual(table.count(name), 1)

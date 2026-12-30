@@ -1,8 +1,7 @@
-"""Best-effort S2 lifecycle timings for the tasks launched by one suite run."""
+"""Best-effort lifecycle timings for the tasks launched by one suite run."""
 
 import os
 from dataclasses import dataclass, field
-from uuid import UUID
 
 import requests
 
@@ -28,36 +27,17 @@ class Timings:
         return [row[key] for row in self.by_task.values() if key in row]
 
 
-def _request(method, url, headers, **kwargs):
+def _rows(method, url, headers, key, **kwargs):
     try:
         response = requests.request(
             method, url, headers=headers, timeout=(3, 10), allow_redirects=False, **kwargs
         )
         if response.status_code != 200:
-            return {}
+            return []
         body = response.json()
     except (requests.RequestException, ValueError):
-        return {}
-    return body if isinstance(body, dict) else {}
-
-
-def run_url():
-    """Link to this schedule invocation, even when it has no successful children."""
-    try:
-        task = UUID(os.environ["TASK_ID"])
-        host = os.environ["BEAM_GATEWAY_HOST"]
-        workspace = os.environ["BEAM_WORKSPACE_ID"]
-        headers = {"Authorization": f"Bearer {os.environ['BEAM_AUTH_TOKEN']}"}
-        data = _request("GET", f"https://{host}/api/v1/task/{workspace}/{task}", headers)
-        app = UUID(data["app"]["id"])
-        deployment = UUID(data["deployment"]["id"])
-    except (KeyError, TypeError, ValueError, AttributeError):
-        return None
-    return f"https://platform.stage.beam.cloud/apps/{app}/deployment/{deployment}/tasks/{task}"
-
-
-def _rows(method, url, headers, key, **kwargs):
-    rows = _request(method, url, headers, **kwargs).get(key)
+        return []
+    rows = body.get(key) if isinstance(body, dict) else None
     if not isinstance(rows, list):
         return []
     return [row for row in rows if isinstance(row, dict) and not row.get("error")]
