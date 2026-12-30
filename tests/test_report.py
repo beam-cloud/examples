@@ -1,0 +1,84 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from tests.metrics import Timings
+from tests.report import Result, build
+
+
+class TestReport(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.history = Path(directory.name)
+
+    def report(self, ms=2500, starts=(100, 200), status="pass", containers=None, **kwargs):
+        data = {str(i): {"startup_ms": value, "image_ms": 0} for i, value in enumerate(starts)}
+        total = containers or len(data)
+        rows = [
+            Result("test_task_queue", status, ms, [str(i) for i in range(total)]),
+            Result("test_gpu_acceleration", "skip", 0, []),
+        ]
+        return build(rows, ms, Timings(data, total, total), directory=self.history, **kwargs)
+
+    def test_compact_success_with_nearest_rank_tail_and_link(self):
+        payload = self.report(starts=range(10, 210, 10), url="https://example.com/run")
+        text = payload["text"]
+        self.assertIn("<https://example.com/run|View run>", text)
+        self.assertIn("1 skipped (GPU acceleration)", text)
+        self.assertIn("p50 *105 ms*", text)
+        self.assertIn("p95 *190 ms*", text)
+        self.assertIn("Image 0 ms", text)
+        self.assertIn("1/3 passing runs", text)
+        self.assertEqual([block["type"] for block in payload["blocks"]], ["section", "context"])
+        self.assertFalse(payload["unfurl_links"])
+        sample = json.loads(next(self.history.iterdir()).read_text())
+        self.assertEqual(sample, {"suite": 2500, "test_task_queue": 2500, "p50": 105, "p95": 190})
+
+    def test_regression_compares_to_prior_median_and_caps_highlights(self):
+        for ms in [2500, 30000, 2500]:
+            self.assertNotIn("*Slower*", self.report(ms)["text"])
+        text = self.report(4000, starts=(400, 600))["text"]
+        self.assertIn(":warning:", text)
+        self.assertIn("Task queue 2.5s → *4.0s*", text)
+        self.assertIn("Startup p95 200 ms → *600 ms*", text)
+        self.assertIn("+1 more", text)
+        self.assertIn("(+60%)", text)
+        self.assertIn("median of 3", text)
+
+    def test_small_or_noisy_changes_do_not_alert(self):
+        for _ in range(3):
+            self.report()
+        # 36% slower, but the 900 ms delta is below the one-second noise floor.
+        self.assertNotIn("*Slower*", self.report(3400, starts=(150, 300))["text"])
+        self.assertIn("(-20%)", self.report(2000)["text"])
+
+    def test_partial_metrics_do_not_bias_percentiles(self):
+        for _ in range(3):
+            text = self.report(starts=(100,), containers=2)["text"]
+            self.assertIn("1/2 starts, partial", text)
+        self.assertNotIn("Slower", self.report(starts=(700, 800))["text"])
+        self.assertIn("Unavailable", self.report(starts=())["text"])
+
+    def test_excludes_failures_malformed_history_and_different_suites(self):
+        for i, value in enumerate(
+            ["{", "null", '{"suite":50,"test_other":30}', '{"suite":"bad","test_task_queue":34}']
+        ):
+            (self.history / f"timing-v1-{i}.json").write_text(value)
+        text = self.report(status="fail")["text"]
+        self.assertIn(":x:", text)
+        self.assertIn("*Failed*   task queue", text)
+        self.assertEqual(len(list(self.history.iterdir())), 4)
+        self.assertIn("1/3 passing runs", self.report()["text"])
+
+    def test_missing_volume_still_reports(self):
+        self.history = self.history / "not-mounted"
+        self.assertIn("Timing history unavailable", self.report()["text"])
+
+    def test_only_seven_most_recent_comparable_runs(self):
+        for ms in [10000] * 5 + [2500] * 4:
+            self.report(ms)
+        text = self.report(4000)["text"]
+        self.assertIn("median of 7", text)
+        self.assertIn("Task queue 2.5s", text)

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from unittest import SkipTest
 from urllib.parse import urlsplit
@@ -16,13 +17,40 @@ import requests
 EXAMPLES = Path(__file__).resolve().parents[1]
 GATEWAY_HOST = os.getenv("BEAM_GATEWAY_HOST", "app.stage.beam.cloud")
 API_HOST = os.getenv("BEAM_API_HOST", "api.stage.beam.cloud")
+_task_ids: ContextVar[list[str] | None] = ContextVar("task_ids", default=None)
+
+
+@contextmanager
+def capture_tasks():
+    """Collect only the task IDs returned by this test, including mapped calls."""
+    ids = []
+    token = _task_ids.set(ids)
+    try:
+        yield ids
+    finally:
+        _task_ids.reset(token)
+
+
+def _record_task(value):
+    ids = _task_ids.get()
+    if ids is None or not isinstance(value, str):
+        return
+    try:
+        task_id = str(UUID(value))
+    except ValueError:
+        return
+    if task_id not in ids:
+        ids.append(task_id)
 
 
 def _run(directory, *args):
     # The scheduled container runs the worker SDK. Its children are SDK clients.
     env = os.environ.copy()
-    for key in ("CONTAINER_ID", "BETA9_IMPORTING_USER_CODE", "SLACK_WEBHOOK_URL"):
+    for key in ("CONTAINER_ID", "BETA9_IMPORTING_USER_CODE", "SLACK_WEBHOOK_URL", "BETA9_VERBOSE"):
         env.pop(key, None)
+    # The SDK writes a completion line to stderr for each remote function.
+    if _task_ids.get() is not None and args == ("app.py",):
+        env["BETA9_VERBOSE"] = "1"
     env.update(
         PYTHONPATH="/opt/integration-client",
         CONFIG_PATH="/tmp/integration-test-config.ini",
@@ -39,6 +67,9 @@ def _run(directory, *args):
         text=True,
         timeout=600,
     )
+    if "BETA9_VERBOSE" in env:
+        for task_id in re.findall(r"Function complete: ([\da-fA-F-]{36})\b", result.stderr):
+            _record_task(task_id)
     if result.returncode:
         # CLI output can include signed URLs or credentials. Only report the error class.
         errors = re.findall(r"\b\w+(?:Error|Exception):", result.stderr)
@@ -82,6 +113,7 @@ def _invoke(url, **payload):
     response = requests.post(
         url, headers=_headers(), json=payload, timeout=(10, 300), allow_redirects=False
     )
+    _record_task(response.headers.get("X-Task-Id"))
     assert response.status_code == 200, f"Invocation returned HTTP {response.status_code}"
     return response.json()
 
@@ -126,6 +158,7 @@ def test_task_queue():
     with _deployment("task_queues", "multiply") as url:
         task_id = _invoke(url, x=2)["task_id"]
         assert task_id, "No task ID returned"
+        _record_task(task_id)
         deadline = time.monotonic() + 300
         while True:
             response = requests.get(

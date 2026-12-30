@@ -1,11 +1,14 @@
 import inspect
+import json
 import os
 import time
 from importlib.metadata import version
 from unittest import SkipTest
 
-from beam import Image, env, schedule
+from beam import Image, Volume, env, schedule
 from slack_sdk.webhook import WebhookClient
+
+from tests import light_test, metrics, report
 
 
 def runner_image():
@@ -22,6 +25,25 @@ def runner_image():
     return image
 
 
+def run_case(name, test):
+    print(f"Running {name}", flush=True)
+    before = time.monotonic()
+    with light_test.capture_tasks() as task_ids:
+        try:
+            test()
+        except SkipTest as exc:
+            status, detail = "skip", str(exc)
+        except Exception as exc:
+            # Request exceptions can include signed URLs. Only our own errors are safe to print.
+            detail = str(exc) if type(exc) in (RuntimeError, AssertionError, TimeoutError) else ""
+            status, detail = "fail", f"{type(exc).__name__} {detail}"
+        else:
+            status, detail = "pass", ""
+    ms = round((time.monotonic() - before) * 1000)
+    print(f"{status.upper()} {name} ({ms / 1000:.1f}s) {detail}".rstrip(), flush=True)
+    return report.Result(name, status, ms, task_ids)
+
+
 @schedule(
     "0 2,14,19 * * 1-5",
     secrets=[
@@ -32,12 +54,11 @@ def runner_image():
         "SLACK_WEBHOOK_URL",
     ],
     image=runner_image(),
+    volumes=[Volume(name="integration-test-history", mount_path=str(report.HISTORY))],
     memory="1Gi",
     retries=0,  # A failed suite should send one report, not repeat all the deployments.
 )
 def run_tests():
-    from tests import light_test
-
     tests = [
         (name, func)
         for name, func in inspect.getmembers(light_test, inspect.isfunction)
@@ -47,37 +68,27 @@ def run_tests():
         raise RuntimeError("No integration tests found")
 
     start = time.monotonic()
-    results = []
-    failures = []
-    skipped = 0
-    for name, test in tests:
-        print(f"Running {name}", flush=True)
-        before = time.monotonic()
-        try:
-            test()
-        except SkipTest as exc:
-            skipped += 1
-            print(f"SKIP {name} ({exc})", flush=True)
-            results.append(f"⏭️ {name} ({exc})")
-            continue
-        except Exception as exc:
-            failures.append(name)
-            print(f"FAIL {name} ({type(exc).__name__}) {exc}", flush=True)
-            icon = "❌"
-        else:
-            print(f"PASS {name}", flush=True)
-            icon = "✅"
-        results.append(f"{icon} {name} ({time.monotonic() - before:.1f}s)")
-
-    executed = len(tests) - skipped
-    passed = executed - len(failures)
-    summary = f"{passed}/{executed} succeeded, {skipped} skipped in {time.monotonic() - start:.1f}s"
-    print(summary, flush=True)
-    report = WebhookClient(os.environ["SLACK_WEBHOOK_URL"]).send(
-        text="*Integration Tests Results 🥽🔬*\n" + "\n".join(results) + f"\n{summary}"
+    results = [run_case(name, test) for name, test in tests]
+    elapsed_ms = round((time.monotonic() - start) * 1000)
+    failures = [r.name for r in results if r.status == "fail"]
+    skipped = sum(r.status == "skip" for r in results)
+    executed = len(results) - skipped
+    print(
+        f"{executed - len(failures)}/{executed} succeeded, {skipped} skipped in {elapsed_ms / 1000:.1f}s",
+        flush=True,
     )
-    if report.status_code != 200:
-        raise RuntimeError(f"Slack report returned HTTP {report.status_code}")
+
+    # Collect after the suite so network latency doesn't affect test timings.
+    timings = metrics.collect([task for r in results for task in r.task_ids])
+    for result in results:
+        samples = [timings.by_task.get(task, {}) for task in result.task_ids]
+        if samples:
+            print(f"S2 {result.name} {json.dumps(samples)}", flush=True)
+    message = report.build(results, elapsed_ms, timings, metrics.run_url())
+    print(message["text"], flush=True)
+    response = WebhookClient(os.environ["SLACK_WEBHOOK_URL"]).send(**message)
+    if response.status_code != 200:
+        raise RuntimeError(f"Slack report returned HTTP {response.status_code}")
     print("Slack accepted the integration test report", flush=True)
     if failures:
         raise RuntimeError(f"Failed integration tests: {', '.join(failures)}")
