@@ -82,7 +82,6 @@ def run_tests():
 
 def ship_results_to_slack(tests, test_index_failed, test_times, total_time):
     slack_url = os.getenv("SLACK_WEBHOOK_URL")
-    print(f"Slack url: {slack_url}")
     total_time_str = seconds_to_readable(total_time)
 
     test_results_str = ""

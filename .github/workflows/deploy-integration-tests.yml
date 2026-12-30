@@ -33,15 +33,9 @@ jobs:
           poetry export --without-hashes --format=requirements.txt > requirements.txt
           pip install -r requirements.txt
 
-      - name: Configure Beta9
-        env:
-          BETA9_TOKEN: ${{ secrets.BEAM_INTEGRATION_TEST_TOKEN }}
-        run: |
-          touch inputs.txt
-          echo gateway.stage.beam.cloud >> inputs.txt
-          echo 443 >> inputs.txt
-          echo $BETA9_TOKEN >> inputs.txt
-          cat inputs.txt | beta9 config create default
-
       - name: Deploy
-        run: cd tests && beta9 deploy app.py:run_tests -n integration-tests
+        env:
+          BETA9_GATEWAY_HOST: gateway.stage.beam.cloud
+          BETA9_GATEWAY_PORT: "443"
+          BETA9_TOKEN: ${{ secrets.BEAM_INTEGRATION_TEST_TOKEN }}
+        run: beta9 deploy tests/app.py:run_tests -n integration-tests
