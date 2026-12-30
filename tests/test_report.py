@@ -20,7 +20,9 @@ class TestReport(unittest.TestCase):
             Result("test_task_queue", status, ms, [str(i) for i in range(total)]),
             Result("test_gpu_acceleration", "skip", 0, [], "No GPUs in staging"),
         ]
-        return build(rows, ms, Timings(data, total, total), directory=self.history, **kwargs)
+        payload = build(rows, ms, Timings(data, total, total), directory=self.history, **kwargs)
+        payload["text"] = payload["text"].replace("\u00a0", " ")
+        return payload
 
     def test_self_contained_report_with_nearest_rank_tail(self):
         payload = self.report(starts=range(10, 210, 10))
@@ -30,14 +32,15 @@ class TestReport(unittest.TestCase):
         self.assertNotIn("S2", json.dumps(payload))
         self.assertIn("1 skipped", text)
         self.assertIn("test_gpu_acceleration", text)
-        self.assertIn("SKIP  No GPUs in staging", text)
+        self.assertIn("Skipped — No GPUs in staging", text)
         self.assertIn("*Timing*", text)
         self.assertIn("p50 *105 ms*", text)
         self.assertIn("p95 *190 ms*", text)
         self.assertIn("Image 0 ms", text)
         self.assertIn("1/3 passing runs", text)
         self.assertEqual(
-            [block["type"] for block in payload["blocks"]], ["section", "section", "context"]
+            [block["type"] for block in payload["blocks"]],
+            ["section", "divider", "section", "section", "context"],
         )
         self.assertFalse(payload["unfurl_links"])
         sample = json.loads(next(self.history.iterdir()).read_text())
@@ -48,7 +51,7 @@ class TestReport(unittest.TestCase):
             self.assertNotIn("*Slower*", self.report(ms)["text"])
         text = self.report(4000, starts=(400, 600))["text"]
         self.assertIn(":warning:", text)
-        self.assertIn("Task queue 2.5s → *4.0s*", text)
+        self.assertIn("Task queue 2.5 s → *4.0 s*", text)
         self.assertIn("Startup p95 200 ms → *600 ms*", text)
         self.assertIn("+1 more", text)
         self.assertIn("(+60%)", text)
@@ -75,7 +78,7 @@ class TestReport(unittest.TestCase):
             (self.history / f"timing-v2-{i}.json").write_text(value)
         text = self.report(status="fail")["text"]
         self.assertIn(":x:", text)
-        self.assertIn(":x:  `test_task_queue`", text)
+        self.assertIn(":x:  *test_task_queue*", text)
         self.assertEqual(len(list(self.history.iterdir())), 4)
         self.assertIn("1/3 passing runs", self.report()["text"])
 
@@ -88,9 +91,9 @@ class TestReport(unittest.TestCase):
             self.report(ms)
         text = self.report(4000)["text"]
         self.assertIn("median of 7", text)
-        self.assertIn("Task queue 2.5s", text)
+        self.assertIn("Task queue 2.5 s", text)
 
-    def test_rows_include_names_status_timings_and_failure_reason(self):
+    def test_stacked_results_include_timings_units_and_failure_reason(self):
         cases = [
             Result("test_map", "pass", 2400, ["a", "b"]),
             Result("test_custom_image", "fail", 3200, ["c"], "HTTP 503"),
@@ -106,17 +109,34 @@ class TestReport(unittest.TestCase):
             3,
         )
         payload = build(cases, 5600, timings, directory=self.history)
-        table = payload["blocks"][1]["text"]["text"]
-        self.assertIn(table, payload["text"])
-        self.assertIn("HTTP 503", payload["blocks"][0]["text"]["text"])
-        self.assertIn("max *800 ms* (custom image)", payload["text"])
-        lines = [" ".join(line.split()) for line in table.splitlines()]
-        self.assertIn("✓ test_map 2.4s 2 6 0 200 250", lines)
-        self.assertIn("✗ test_custom_image 3.2s 1 15 — 800 —", lines)
-        self.assertIn("– test_gpu_acceleration SKIP No GPUs in staging", lines)
+        details = [block["text"]["text"] for block in payload["blocks"][2:-1]]
+        for detail in details:
+            self.assertIn(detail, payload["text"])
+        failure, passed, skipped = [line.replace("\u00a0", " ") for line in details]
+        self.assertIn(":x:  *test_custom_image*   ·   *3.2 s*", failure)
+        self.assertIn("HTTP 503", failure)
+        self.assertIn("Startup 800 ms  (queue 15 ms, image —)   ·   Execution —", failure)
+        self.assertIn("*test_map*   ·   *2.4 s*   ·   2 tasks", passed)
+        self.assertIn("Startup 200 ms  (queue 6 ms, image 0 ms)   ·   Execution 250 ms", passed)
+        self.assertIn("Skipped — No GPUs in staging", skipped)
+        self.assertIn("max *800\u00a0ms* (custom image)", payload["text"])
         self.assertFalse(list(self.history.iterdir()))
 
-    def test_full_suite_fits_in_one_table_with_deltas(self):
+    def test_single_test_block_keeps_units_attached(self):
+        case = Result("test_preload_models", "pass", 20773, ["a"])
+        timings = Timings(
+            {"a": {"startup_ms": 5554, "scheduling_ms": 4887, "image_ms": 30, "runner_ms": 1088}},
+            1,
+            1,
+        )
+        text = build([case], 20773, timings, directory=self.history)["blocks"][2]["text"]["text"]
+        self.assertIn("*20.8\u00a0s*", text)
+        self.assertIn(
+            "Startup 5.6\u00a0s  (queue 4.9\u00a0s, image 30\u00a0ms)   ·   Execution 1.1\u00a0s",
+            text,
+        )
+
+    def test_full_suite_includes_every_result_once_with_deltas(self):
         from tests import light_test
 
         names = sorted(name for name in vars(light_test) if name.startswith("test_"))
@@ -125,8 +145,10 @@ class TestReport(unittest.TestCase):
             build(cases, 70000, Timings(), directory=self.history)
         cases[0].ms = 6500
         payload = build(cases, 71500, Timings(), directory=self.history)
-        table = payload["blocks"][1]["text"]["text"]
-        self.assertIn("+30%", table)
-        self.assertLess(len(table), 3000)
+        details = [block["text"]["text"] for block in payload["blocks"][2:-1]]
+        self.assertEqual(len(details), len(names))
+        self.assertIn("+30%", details[0])
+        self.assertNotIn("```", payload["text"])
+        self.assertLess(len(payload["blocks"]), 50)
         for name in names:
-            self.assertEqual(table.count(name), 1)
+            self.assertEqual(payload["text"].count(name), 1)

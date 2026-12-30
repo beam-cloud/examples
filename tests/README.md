@@ -25,16 +25,16 @@ The runner logs each result, sends one Slack report, and fails the task if any t
 
 ## Reading the Slack report
 
-The Slack message shows every example by name, with its result, total time and number of child tasks. Failures include a short diagnostic. Skips include a reason. The suite timer stops before collecting metrics or posting to Slack.
+Each example gets its own Slack section with its name, result, total time and number of child tasks. Failures come first, then the slowest passing tests. Failures include a short diagnostic. Skips include a reason. The suite timer stops before collecting metrics or posting to Slack.
 
-Phase columns show the median in milliseconds per test. A dash means the measurement was unavailable. These timings can overlap.
+Phase times show the median per test. Each measurement includes its unit, either seconds or milliseconds. A dash means the measurement was unavailable. These timings can overlap.
 
-| Column | Meaning |
+| Phase | Meaning |
 | --- | --- |
 | Queue | Scheduler queue entry to worker receipt |
 | Image | Time spent loading the image |
-| Start | Scheduler queue entry to the container reaching RUNNING, including queueing and image load |
-| Exec | Time spent executing the task in the runner |
+| Startup | Scheduler queue entry to the container reaching RUNNING, including queueing and image load |
+| Execution | Time spent executing the task in the runner |
 
 The runner reads lifecycle events from the workspace API using task IDs returned by each example. Each container counts once for startup, even when calls share it. The summary shows median, nearest-rank p95 and maximum startup times, including the example with the slowest start. The start metric uses `scheduler_queue_to_running_ms` because the first event timestamp can be rounded to whole seconds.
 

@@ -52,7 +52,10 @@ def _history(directory, sample, save):
 
 
 def _duration(ms):
-    return f"{ms / 1000:.1f}s" if ms >= 1000 else f"{ms:.0f} ms"
+    # Nonbreaking spaces keep each value and unit together on narrow screens.
+    if ms < 1000:
+        return f"{ms:.0f}\u00a0ms"
+    return f"{ms / 1000:.1f}\u00a0s"
 
 
 def _baselines(sample, previous):
@@ -115,36 +118,34 @@ def _startup(active, timings):
     )
 
 
-def _table(results, timings, baselines):
-    """Keep names and totals on the left so they stay together on narrow screens."""
-    columns = [
-        ("Queue", "scheduling_ms"),
-        ("Image", "image_ms"),
-        ("Start", "startup_ms"),
-        ("Exec", "runner_ms"),
-    ]
-    width = max(len(r.name) for r in results)
-    delta = "     Δ" if baselines else ""
-    rows = [
-        f"  {'Test':<{width}}  Total{delta} Tasks" + "".join(f"{name:>6}" for name, _ in columns)
-    ]
-    for result in results:
-        if result.status == "skip":
-            rows.append(f"– {result.name:<{width}}   SKIP  {result.detail}")
-            continue
-        mark = "✓" if result.status == "pass" else "✗"
-        row = f"{mark} {result.name:<{width}} {result.ms / 1000:5.1f}s"
-        if baselines:
-            base = baselines.get(result.name)
-            diff = f"{(result.ms / base - 1):+.0%}" if base else "—"
-            row += f"{diff:>6}"
-        tasks = [timings.by_task.get(t, {}) for t in result.task_ids]
-        row += f"{len(tasks) or '—':>6}"
-        for _, key in columns:
-            values = [task[key] for task in tasks if key in task]
-            row += f"{round(median(values)) if values else '—':>6}"
-        rows.append(row)
-    return "```\n" + "\n".join(rows) + "\n```"
+def _test_detail(result, timings, baselines):
+    """Use labeled lines so every test remains readable in a narrow Slack pane."""
+    if result.status == "skip":
+        return f":fast_forward:  *{result.name}*   ·   Skipped — {result.detail}"
+
+    icon = ":x:" if result.status == "fail" else ":white_check_mark:"
+    duration = f"*{_duration(result.ms)}*" + _change(result.ms, baselines.get(result.name))
+    heading = f"{icon}  *{result.name}*   ·   {duration}"
+    tasks = [timings.by_task.get(t, {}) for t in result.task_ids]
+    if tasks:
+        heading += f"   ·   {len(tasks)} " + ("task" if len(tasks) == 1 else "tasks")
+    lines = [heading]
+    if result.detail:
+        lines.append(f"  {result.detail}")
+    if not any(tasks):
+        lines.append("  Phase timings unavailable")
+        return "\n".join(lines)
+
+    def phase(key):
+        values = [task[key] for task in tasks if key in task]
+        return _duration(median(values)) if values else "—"
+
+    lines.append(
+        f"  Startup {phase('startup_ms')}  "
+        f"(queue {phase('scheduling_ms')}, image {phase('image_ms')})   ·   "
+        f"Execution {phase('runner_ms')}"
+    )
+    return "\n".join(lines)
 
 
 def build(results: list[Result], elapsed_ms: int, timings: Timings, directory=HISTORY):
@@ -178,8 +179,6 @@ def build(results: list[Result], elapsed_ms: int, timings: Timings, directory=HI
     if skipped:
         counts.append(f"{len(skipped)} skipped")
     lines = [f"{icon}  *Staging integration tests*   ·   {duration}", "   ·   ".join(counts)]
-    for result in failed:
-        lines.append(f":x:  `{result.name}`   {result.detail or 'Failed'}")
     if changes:
         lines.append("*Slower*   " + "   ·   ".join(changes[:2]))
         if len(changes) > 2:
@@ -197,25 +196,31 @@ def build(results: list[Result], elapsed_ms: int, timings: Timings, directory=HI
         )
         lines[-1] += f"   ·   max *{_duration(worst)}* ({label})"
 
-    table = _table(results, timings, baselines)
-    legend = "Phases in ms, median per test. Start includes queue and image load. — = unavailable."
     medians = []
     for key, label in (
         ("scheduling_ms", "Queue"),
         ("image_ms", "Image"),
-        ("runtime_ms", "Runtime"),
-        ("runner_ms", "Exec"),
+        ("runtime_ms", "Worker startup"),
+        ("runner_ms", "Execution"),
     ):
         if values := timings.values(key):
             medians.append(f"{label} {_duration(median(values))}")
     if medians:
         lines.append("Medians   " + "   ·   ".join(medians))
     if baselines:
-        baseline = "Δ in total time vs. " + baseline.removeprefix("Baseline · ")
-    context = f"{legend}\n{baseline}"
+        baseline = "Changes vs. " + baseline.removeprefix("Baseline · ")
+    context = f"{baseline}   ·   Phase times are medians. A dash means unavailable."
+    # Surface failures and the tests that account for most of the suite time first.
+    ordered = sorted(results, key=lambda r: (r.status != "fail", r.status == "skip", -r.ms))
+    details = [_test_detail(r, timings, baselines) for r in ordered]
     return {
-        "text": "\n".join([*lines, table, context]),
-        "blocks": [_section("\n".join(lines)), _section(table), _context(context)],
+        "text": "\n".join([*lines, *details, context]),
+        "blocks": [
+            _section("\n".join(lines)),
+            {"type": "divider"},
+            *(_section(detail) for detail in details),
+            _context(context),
+        ],
         "unfurl_links": False,
         "unfurl_media": False,
     }
