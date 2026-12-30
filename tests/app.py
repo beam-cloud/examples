@@ -2,6 +2,7 @@ import inspect
 import os
 import time
 from importlib.metadata import version
+from unittest import SkipTest
 
 from beam import Image, env, schedule
 from slack_sdk.webhook import WebhookClient
@@ -48,11 +49,17 @@ def run_tests():
     start = time.monotonic()
     results = []
     failures = []
+    skipped = 0
     for name, test in tests:
         print(f"Running {name}", flush=True)
         before = time.monotonic()
         try:
             test()
+        except SkipTest as exc:
+            skipped += 1
+            print(f"SKIP {name} ({exc})", flush=True)
+            results.append(f"⏭️ {name} ({exc})")
+            continue
         except Exception as exc:
             failures.append(name)
             print(f"FAIL {name} ({type(exc).__name__}) {exc}", flush=True)
@@ -62,8 +69,9 @@ def run_tests():
             icon = "✅"
         results.append(f"{icon} {name} ({time.monotonic() - before:.1f}s)")
 
-    passed = len(tests) - len(failures)
-    summary = f"{passed}/{len(tests)} succeeded in {time.monotonic() - start:.1f}s"
+    executed = len(tests) - skipped
+    passed = executed - len(failures)
+    summary = f"{passed}/{executed} succeeded, {skipped} skipped in {time.monotonic() - start:.1f}s"
     print(summary, flush=True)
     report = WebhookClient(os.environ["SLACK_WEBHOOK_URL"]).send(
         text="*Integration Tests Results 🥽🔬*\n" + "\n".join(results) + f"\n{summary}"

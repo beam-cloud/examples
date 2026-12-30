@@ -7,6 +7,7 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from unittest import SkipTest
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -96,6 +97,8 @@ def test_custom_image():
 
 
 def test_gpu_acceleration():
+    if os.getenv("RUN_GPU_TESTS") != "1":
+        raise SkipTest("GPU tests disabled on staging")
     with _deployment("gpu_acceleration", "handler") as url:
         assert "This container has a GPU attached" in _invoke(url)
 
@@ -140,8 +143,7 @@ def test_task_queue():
 
 def test_task_callbacks():
     output = _run("callbacks", "app.py")
-    assert "Sending data to callback" in output
-    assert re.search(r"Callback request (?:attempt \d+/\d+ )?took", output)
+    assert "Received the expected task result" in output, "Callback delivery failed"
 
 
 def test_running_functions():

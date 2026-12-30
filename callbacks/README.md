@@ -1,8 +1,7 @@
-# Task Callbacks
+# Task callbacks
 
-You can fire callbacks to your own web server when a Beam task finishes running.
+Beam sends a POST request to the function's `callback_url` when the task finishes.
 
-If you supply a `callback_url` argument to your function decorator,
-Beam will make a POST request to your server whenever a task finishes running.
+Run `python app.py` for a self-contained example. The function starts a one-request HTTP receiver on the loopback interface inside its container. It checks the status, the presence of the signature header, and the result payload before returning HTTP 204.
 
-Callbacks fire for both successful and failed tasks.
+To use your own receiver, set `EXAMPLE_CALLBACK_URL` to its HTTPS URL before running the example. The receiver should verify the callback signature before trusting the payload.
