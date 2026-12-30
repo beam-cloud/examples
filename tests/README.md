@@ -27,7 +27,7 @@ The runner logs each result, sends one Slack report, and fails the task if any t
 
 **View run** opens the staging task. Its logs include each test’s wall time and S2 measurements in milliseconds. The suite timer stops before collecting metrics or posting to Slack.
 
-The runner reads the workspace’s S2 events through the Beam API using the task IDs returned by each example. Startup measures the time from container request to running. Each container counts once, even if several calls share it. Slack shows the median and nearest-rank p95, plus medians for scheduling, image loading, runtime startup and task execution. These spans can overlap. Missing values are omitted.
+The runner reads the workspace’s S2 events through the Beam API using the task IDs returned by each example. Startup uses `scheduler_queue_to_running_ms`, from scheduler queue entry to the container reaching RUNNING. This avoids an earlier event timestamp that can be rounded to whole seconds. Each container counts once, even if several calls share it. Slack shows the median and nearest-rank p95, plus medians for scheduling, image loading, runtime startup and task execution. These spans can overlap. Missing values are omitted.
 
 After three passing runs with the same enabled tests, Slack shows changes against the median of up to seven prior passes. Only complete startup samples contribute to startup comparisons. The runner reads up to 30 recent numeric summaries from the private `integration-test-history` volume. Each passing run adds one JSON file.
 

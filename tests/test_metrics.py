@@ -23,7 +23,8 @@ class TestMetrics(unittest.TestCase):
         container = {"container_id": "c", "stub_id": "s"}
         task = {"container_id": "c", "stub": {"id": "s"}}
         startup = {
-            "container_request_to_running_ms": 500,
+            "container_request_to_running_ms": 970,
+            "scheduler_queue_to_running_ms": 500,
             "scheduler_queue_to_worker_receive_ms": 42,
             "image_ms": 0,
             "mount_ms": 28,
@@ -104,6 +105,22 @@ class TestMetrics(unittest.TestCase):
             requests.Timeout(),
         ]
         self.assertEqual(collect(["a"]).by_task, {"a": {"image_ms": 12}})
+
+    def test_rounded_first_event_does_not_substitute_for_missing_queue_time(self, request):
+        request.side_effect = [
+            response(data=[{"id": "a", "stub": {"id": "s"}, "container_id": "c"}]),
+            response(
+                items=[
+                    {
+                        "container_id": "c",
+                        "stub_id": "s",
+                        "summary": {"container_request_to_running_ms": 970},
+                    }
+                ]
+            ),
+            response(items=[]),
+        ]
+        self.assertEqual(collect(["a"]).values("startup_ms"), [])
 
     def test_missing_config_or_tasks_skips_collection(self, request):
         self.assertEqual(collect([]), Timings())

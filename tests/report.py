@@ -30,7 +30,7 @@ def _history(directory, sample, save):
     """Only numeric summaries of passing runs go on the workspace volume."""
     tests = {k for k in sample if k.startswith("test_")}
     previous = []
-    for path in sorted(directory.glob("timing-v1-*.json"), reverse=True)[:30]:
+    for path in sorted(directory.glob("timing-v2-*.json"), reverse=True)[:30]:
         try:
             row = json.loads(path.read_text())
         except (ValueError, OSError):
@@ -46,7 +46,7 @@ def _history(directory, sample, save):
 
     if save:
         # Separate files avoid a read-modify-write race on overlapping runs.
-        (directory / f"timing-v1-{time.time_ns()}.json").write_text(json.dumps(sample))
+        (directory / f"timing-v2-{time.time_ns()}.json").write_text(json.dumps(sample))
     return previous
 
 
@@ -118,7 +118,7 @@ def _phases(timings):
     # Stage medians can overlap. They aren't components to add up to startup.
     phases = []
     for key, label in (
-        ("scheduling_ms", "Queue"),
+        ("scheduling_ms", "Scheduling"),
         ("image_ms", "Image"),
         ("runtime_ms", "Runtime"),
         ("runner_ms", "Runner"),
@@ -175,7 +175,7 @@ def build(results: list[Result], elapsed_ms: int, timings: Timings, url=None, di
     percentiles = [
         f"{key} *{_duration(ms)}*" + _change(ms, baselines.get(key)) for key, ms in startup.items()
     ]
-    lines.append("*S2 startup*   " + "   ·   ".join([*percentiles, coverage]))
+    lines.append("*S2 queue → running*   " + "   ·   ".join([*percentiles, coverage]))
     context = [baseline]
     if phases := _phases(timings):
         context.insert(0, "Medians    " + "   ·   ".join(phases))

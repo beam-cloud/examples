@@ -27,6 +27,7 @@ class TestReport(unittest.TestCase):
         text = payload["text"]
         self.assertIn("<https://example.com/run|View run>", text)
         self.assertIn("1 skipped (GPU acceleration)", text)
+        self.assertIn("S2 queue → running", text)
         self.assertIn("p50 *105 ms*", text)
         self.assertIn("p95 *190 ms*", text)
         self.assertIn("Image 0 ms", text)
@@ -65,7 +66,7 @@ class TestReport(unittest.TestCase):
         for i, value in enumerate(
             ["{", "null", '{"suite":50,"test_other":30}', '{"suite":"bad","test_task_queue":34}']
         ):
-            (self.history / f"timing-v1-{i}.json").write_text(value)
+            (self.history / f"timing-v2-{i}.json").write_text(value)
         text = self.report(status="fail")["text"]
         self.assertIn(":x:", text)
         self.assertIn("*Failed*   task queue", text)

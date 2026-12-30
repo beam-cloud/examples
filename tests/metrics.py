@@ -7,7 +7,9 @@ from uuid import UUID
 import requests
 
 _CONTAINER = {
-    "container_request_to_running_ms": "startup_ms",
+    # Request-to-running can start at an unrelated whole-second lifecycle
+    # timestamp. Queue push and RUNNING are precise, stable boundaries.
+    "scheduler_queue_to_running_ms": "startup_ms",
     "scheduler_queue_to_worker_receive_ms": "scheduling_ms",
     "image_ms": "image_ms",
     "runtime_ms": "runtime_ms",
