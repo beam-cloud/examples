@@ -24,7 +24,7 @@ class Result:
 
     @property
     def label(self):
-        return self.name.removeprefix("test_").replace("_", " ").replace("gpu", "GPU")
+        return self.name.removeprefix("test_").replace("_", " ").capitalize().replace("Gpu", "GPU")
 
 
 def _history(directory, sample, save):
@@ -78,7 +78,7 @@ def _comparison(sample, baselines, results):
     """Use a relative threshold and a noise floor for each kind of timing."""
     changes = []
     labels = {"suite": ("Suite", 5000), "p50": ("Startup p50", 100), "p95": ("Startup p95", 250)}
-    labels.update({r.name: (r.label.capitalize(), 1000) for r in results})
+    labels.update({r.name: (r.label, 1000) for r in results})
     for key, baseline in baselines.items():
         label, floor = labels[key]
         value = sample[key]
@@ -119,33 +119,29 @@ def _startup(active, timings):
 
 
 def _test_detail(result, timings, baselines):
-    """Use labeled lines so every test remains readable in a narrow Slack pane."""
     if result.status == "skip":
-        return f":fast_forward:  *{result.name}*   ·   Skipped — {result.detail}"
+        return f":fast_forward: *{result.label}* · Skipped — {result.detail}"
 
     icon = ":x:" if result.status == "fail" else ":white_check_mark:"
-    duration = f"*{_duration(result.ms)}*" + _change(result.ms, baselines.get(result.name))
-    heading = f"{icon}  *{result.name}*   ·   {duration}"
     tasks = [timings.by_task.get(t, {}) for t in result.task_ids]
-    if tasks:
-        heading += f"   ·   {len(tasks)} " + ("task" if len(tasks) == 1 else "tasks")
-    lines = [heading]
+    count = f" ×{len(tasks)}" if len(tasks) > 1 else ""
+    total = _duration(result.ms) + _change(result.ms, baselines.get(result.name))
+    parts = [f"{icon} *{result.label}*{count} {total}"]
     if result.detail:
-        lines.append(f"  {result.detail}")
-    if not any(tasks):
-        lines.append("  Phase timings unavailable")
-        return "\n".join(lines)
-
-    def phase(key):
-        values = [task[key] for task in tasks if key in task]
-        return _duration(median(values)) if values else "—"
-
-    lines.append(
-        f"  Startup {phase('startup_ms')}  "
-        f"(queue {phase('scheduling_ms')}, image {phase('image_ms')})   ·   "
-        f"Execution {phase('runner_ms')}"
-    )
-    return "\n".join(lines)
+        parts.append(result.detail)
+    if any(tasks):
+        for key, label in (
+            ("startup_ms", "start"),
+            ("runner_ms", "run"),
+            ("scheduling_ms", "queue"),
+            ("image_ms", "image"),
+        ):
+            values = [task[key] for task in tasks if key in task]
+            value = _duration(median(values)) if values else "—"
+            parts.append(f"{label} {value}")
+    elif not result.detail:
+        parts.append("timings unavailable")
+    return " · ".join(parts)
 
 
 def build(results: list[Result], elapsed_ms: int, timings: Timings, directory=HISTORY):
@@ -178,15 +174,15 @@ def build(results: list[Result], elapsed_ms: int, timings: Timings, directory=HI
         counts.append(f"*{len(failed)} failed*")
     if skipped:
         counts.append(f"{len(skipped)} skipped")
-    lines = [f"{icon}  *Staging integration tests*   ·   {duration}", "   ·   ".join(counts)]
+    lines = [" · ".join([f"{icon} *Staging integration tests*", *counts, duration])]
     if changes:
-        lines.append("*Slower*   " + "   ·   ".join(changes[:2]))
+        lines.append("*Slower*   " + " · ".join(changes[:2]))
         if len(changes) > 2:
             lines[-1] += f"   +{len(changes) - 2} more"
     percentiles = [
         f"{key} *{_duration(ms)}*" + _change(ms, baselines.get(key)) for key, ms in startup.items()
     ]
-    lines.append("*Timing*   " + "   ·   ".join([coverage, *percentiles]))
+    lines.append("*Timing*  " + " · ".join([coverage, *percentiles]))
     if startup:
         worst, label = max(
             (timings.by_task[t]["startup_ms"], r.label)
@@ -194,22 +190,22 @@ def build(results: list[Result], elapsed_ms: int, timings: Timings, directory=HI
             for t in r.task_ids
             if "startup_ms" in timings.by_task.get(t, {})
         )
-        lines[-1] += f"   ·   max *{_duration(worst)}* ({label})"
+        lines[-1] += f" · max *{_duration(worst)}* ({label})"
 
     medians = []
     for key, label in (
         ("scheduling_ms", "Queue"),
         ("image_ms", "Image"),
-        ("runtime_ms", "Worker startup"),
-        ("runner_ms", "Execution"),
+        ("runtime_ms", "Runtime"),
+        ("runner_ms", "Run"),
     ):
         if values := timings.values(key):
             medians.append(f"{label} {_duration(median(values))}")
     if medians:
-        lines.append("Medians   " + "   ·   ".join(medians))
+        lines.append("Medians   " + " · ".join(medians))
     if baselines:
         baseline = "Changes vs. " + baseline.removeprefix("Baseline · ")
-    context = f"{baseline}   ·   Phase times are medians. A dash means unavailable."
+    context = f"{baseline} · — unavailable"
     # Surface failures and the tests that account for most of the suite time first.
     ordered = sorted(results, key=lambda r: (r.status != "fail", r.status == "skip", -r.ms))
     details = [_test_detail(r, timings, baselines) for r in ordered]
@@ -217,8 +213,7 @@ def build(results: list[Result], elapsed_ms: int, timings: Timings, directory=HI
         "text": "\n".join([*lines, *details, context]),
         "blocks": [
             _section("\n".join(lines)),
-            {"type": "divider"},
-            *(_section(detail) for detail in details),
+            _section("\n".join(details)),
             _context(context),
         ],
         "unfurl_links": False,

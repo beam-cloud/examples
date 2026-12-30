@@ -31,7 +31,7 @@ class TestReport(unittest.TestCase):
         self.assertNotIn("View run", json.dumps(payload))
         self.assertNotIn("S2", json.dumps(payload))
         self.assertIn("1 skipped", text)
-        self.assertIn("test_gpu_acceleration", text)
+        self.assertIn("GPU acceleration", text)
         self.assertIn("Skipped — No GPUs in staging", text)
         self.assertIn("*Timing*", text)
         self.assertIn("p50 *105 ms*", text)
@@ -40,7 +40,7 @@ class TestReport(unittest.TestCase):
         self.assertIn("1/3 passing runs", text)
         self.assertEqual(
             [block["type"] for block in payload["blocks"]],
-            ["section", "divider", "section", "section", "context"],
+            ["section", "section", "context"],
         )
         self.assertFalse(payload["unfurl_links"])
         sample = json.loads(next(self.history.iterdir()).read_text())
@@ -78,7 +78,7 @@ class TestReport(unittest.TestCase):
             (self.history / f"timing-v2-{i}.json").write_text(value)
         text = self.report(status="fail")["text"]
         self.assertIn(":x:", text)
-        self.assertIn(":x:  *test_task_queue*", text)
+        self.assertIn(":x: *Task queue*", text)
         self.assertEqual(len(list(self.history.iterdir())), 4)
         self.assertIn("1/3 passing runs", self.report()["text"])
 
@@ -93,7 +93,7 @@ class TestReport(unittest.TestCase):
         self.assertIn("median of 7", text)
         self.assertIn("Task queue 2.5 s", text)
 
-    def test_stacked_results_include_timings_units_and_failure_reason(self):
+    def test_one_line_results_include_timings_units_and_failure_reason(self):
         cases = [
             Result("test_map", "pass", 2400, ["a", "b"]),
             Result("test_custom_image", "fail", 3200, ["c"], "HTTP 503"),
@@ -109,17 +109,17 @@ class TestReport(unittest.TestCase):
             3,
         )
         payload = build(cases, 5600, timings, directory=self.history)
-        details = [block["text"]["text"] for block in payload["blocks"][2:-1]]
+        details = payload["blocks"][1]["text"]["text"].splitlines()
         for detail in details:
             self.assertIn(detail, payload["text"])
         failure, passed, skipped = [line.replace("\u00a0", " ") for line in details]
-        self.assertIn(":x:  *test_custom_image*   ·   *3.2 s*", failure)
+        self.assertIn(":x: *Custom image* 3.2 s", failure)
         self.assertIn("HTTP 503", failure)
-        self.assertIn("Startup 800 ms  (queue 15 ms, image —)   ·   Execution —", failure)
-        self.assertIn("*test_map*   ·   *2.4 s*   ·   2 tasks", passed)
-        self.assertIn("Startup 200 ms  (queue 6 ms, image 0 ms)   ·   Execution 250 ms", passed)
+        self.assertIn("start 800 ms · run — · queue 15 ms · image —", failure)
+        self.assertIn("*Map* ×2 2.4 s", passed)
+        self.assertIn("start 200 ms · run 250 ms · queue 6 ms · image 0 ms", passed)
         self.assertIn("Skipped — No GPUs in staging", skipped)
-        self.assertIn("max *800\u00a0ms* (custom image)", payload["text"])
+        self.assertIn("max *800\u00a0ms* (Custom image)", payload["text"])
         self.assertFalse(list(self.history.iterdir()))
 
     def test_single_test_block_keeps_units_attached(self):
@@ -129,10 +129,10 @@ class TestReport(unittest.TestCase):
             1,
             1,
         )
-        text = build([case], 20773, timings, directory=self.history)["blocks"][2]["text"]["text"]
-        self.assertIn("*20.8\u00a0s*", text)
+        text = build([case], 20773, timings, directory=self.history)["blocks"][1]["text"]["text"]
+        self.assertIn("20.8\u00a0s", text)
         self.assertIn(
-            "Startup 5.6\u00a0s  (queue 4.9\u00a0s, image 30\u00a0ms)   ·   Execution 1.1\u00a0s",
+            "start 5.6\u00a0s · run 1.1\u00a0s · queue 4.9\u00a0s · image 30\u00a0ms",
             text,
         )
 
@@ -145,10 +145,11 @@ class TestReport(unittest.TestCase):
             build(cases, 70000, Timings(), directory=self.history)
         cases[0].ms = 6500
         payload = build(cases, 71500, Timings(), directory=self.history)
-        details = [block["text"]["text"] for block in payload["blocks"][2:-1]]
+        details = payload["blocks"][1]["text"]["text"].splitlines()
         self.assertEqual(len(details), len(names))
         self.assertIn("+30%", details[0])
         self.assertNotIn("```", payload["text"])
-        self.assertLess(len(payload["blocks"]), 50)
-        for name in names:
-            self.assertEqual(payload["text"].count(name), 1)
+        self.assertEqual(len(payload["blocks"]), 3)
+        self.assertLess(len(payload["blocks"][1]["text"]["text"]), 3000)
+        for case in cases:
+            self.assertEqual(sum(f"*{case.label}*" in line for line in details), 1)

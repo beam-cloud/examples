@@ -25,7 +25,7 @@ The runner logs each result, sends one Slack report, and fails the task if any t
 
 ## Reading the Slack report
 
-Each example gets its own Slack section with its name, result, total time and number of child tasks. Failures come first, then the slowest passing tests. Failures include a short diagnostic. Skips include a reason. The suite timer stops before collecting metrics or posting to Slack.
+Slack shows one line per test, with failures first and the slowest passing tests next. A multiplier such as ×6 indicates six child tasks. Failures include a short diagnostic and skips include a reason. The suite timer stops before collecting metrics or posting to Slack.
 
 Phase times show the median per test. Each measurement includes its unit, either seconds or milliseconds. A dash means the measurement was unavailable. These timings can overlap.
 
