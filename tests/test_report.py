@@ -20,9 +20,7 @@ class TestReport(unittest.TestCase):
             Result("test_task_queue", status, ms, [str(i) for i in range(total)]),
             Result("test_gpu_acceleration", "skip", 0, [], "No GPUs in staging"),
         ]
-        payload = build(rows, ms, Timings(data, total, total), directory=self.history, **kwargs)
-        payload["text"] = payload["text"].replace("\u00a0", " ")
-        return payload
+        return build(rows, ms, Timings(data, total, total), directory=self.history, **kwargs)
 
     def test_self_contained_report_with_nearest_rank_tail(self):
         payload = self.report(starts=range(10, 210, 10))
@@ -34,9 +32,9 @@ class TestReport(unittest.TestCase):
         self.assertIn("GPU acceleration", text)
         self.assertIn("Skipped — No GPUs in staging", text)
         self.assertIn("*Timing*", text)
-        self.assertIn("p50 *105 ms*", text)
-        self.assertIn("p95 *190 ms*", text)
-        self.assertIn("Image 0 ms", text)
+        self.assertIn("p50 *105ms*", text)
+        self.assertIn("p95 *190ms*", text)
+        self.assertIn("Image 0ms", text)
         self.assertIn("1/3 passing runs", text)
         self.assertEqual(
             [block["type"] for block in payload["blocks"]],
@@ -51,8 +49,8 @@ class TestReport(unittest.TestCase):
             self.assertNotIn("*Slower*", self.report(ms)["text"])
         text = self.report(4000, starts=(400, 600))["text"]
         self.assertIn(":warning:", text)
-        self.assertIn("Task queue 2.5 s → *4.0 s*", text)
-        self.assertIn("Startup p95 200 ms → *600 ms*", text)
+        self.assertIn("Task queue 2.5s → *4.0s*", text)
+        self.assertIn("Startup p95 200ms → *600ms*", text)
         self.assertIn("+1 more", text)
         self.assertIn("(+60%)", text)
         self.assertIn("median of 3", text)
@@ -60,7 +58,7 @@ class TestReport(unittest.TestCase):
     def test_small_or_noisy_changes_do_not_alert(self):
         for _ in range(3):
             self.report()
-        # 36% slower, but the 900 ms delta is below the one-second noise floor.
+        # 36% slower, but the 900ms delta is below the one-second noise floor.
         self.assertNotIn("*Slower*", self.report(3400, starts=(150, 300))["text"])
         self.assertIn("(-20%)", self.report(2000)["text"])
 
@@ -91,7 +89,7 @@ class TestReport(unittest.TestCase):
             self.report(ms)
         text = self.report(4000)["text"]
         self.assertIn("median of 7", text)
-        self.assertIn("Task queue 2.5 s", text)
+        self.assertIn("Task queue 2.5s", text)
 
     def test_one_line_results_include_timings_units_and_failure_reason(self):
         cases = [
@@ -112,28 +110,27 @@ class TestReport(unittest.TestCase):
         details = payload["blocks"][1]["text"]["text"].splitlines()
         for detail in details:
             self.assertIn(detail, payload["text"])
-        failure, passed, skipped = [line.replace("\u00a0", " ") for line in details]
-        self.assertIn(":x: *Custom image* 3.2 s", failure)
+        failure, passed, skipped = details
+        self.assertIn(":x: *Custom image* 3.2s", failure)
         self.assertIn("HTTP 503", failure)
-        self.assertIn("start 800 ms · run — · queue 15 ms · image —", failure)
-        self.assertIn("*Map* ×2 2.4 s", passed)
-        self.assertIn("start 200 ms · run 250 ms · queue 6 ms · image 0 ms", passed)
+        self.assertIn("start 800ms · run — · queue 15ms · image —", failure)
+        self.assertIn("*Map* ×2 2.4s", passed)
+        self.assertIn("start 200ms · run 250ms · queue 6ms · image 0ms", passed)
         self.assertIn("Skipped — No GPUs in staging", skipped)
-        self.assertIn("max *800\u00a0ms* (Custom image)", payload["text"])
+        self.assertIn("max *800ms* (Custom image)", payload["text"])
         self.assertFalse(list(self.history.iterdir()))
 
-    def test_single_test_block_keeps_units_attached(self):
-        case = Result("test_preload_models", "pass", 20773, ["a"])
+    def test_compact_line_with_units(self):
+        case = Result("test_preload_models", "pass", 12448, ["a"])
         timings = Timings(
-            {"a": {"startup_ms": 5554, "scheduling_ms": 4887, "image_ms": 30, "runner_ms": 1088}},
+            {"a": {"startup_ms": 202, "scheduling_ms": 8, "image_ms": 1, "runner_ms": 966}},
             1,
             1,
         )
-        text = build([case], 20773, timings, directory=self.history)["blocks"][1]["text"]["text"]
-        self.assertIn("20.8\u00a0s", text)
-        self.assertIn(
-            "start 5.6\u00a0s · run 1.1\u00a0s · queue 4.9\u00a0s · image 30\u00a0ms",
+        text = build([case], 12448, timings, directory=self.history)["blocks"][1]["text"]["text"]
+        self.assertEqual(
             text,
+            ":white_check_mark: *Preload models* 12.4s · start 202ms · run 966ms · queue 8ms · image 1ms",
         )
 
     def test_full_suite_includes_every_result_once_with_deltas(self):

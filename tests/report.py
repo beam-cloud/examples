@@ -52,10 +52,9 @@ def _history(directory, sample, save):
 
 
 def _duration(ms):
-    # Nonbreaking spaces keep each value and unit together on narrow screens.
     if ms < 1000:
-        return f"{ms:.0f}\u00a0ms"
-    return f"{ms / 1000:.1f}\u00a0s"
+        return f"{ms:.0f}ms"
+    return f"{ms / 1000:.1f}s"
 
 
 def _baselines(sample, previous):
