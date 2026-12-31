@@ -18,7 +18,6 @@ def download_models():
     volumes=[Volume(name="weights", mount_path=CACHE_PATH)],
     cpu=1,
     memory="16Gi",
-    gpu="T4",
     image=Image(python_version="python3.10")
     .add_python_packages(["transformers", "torch", "huggingface_hub[hf-transfer]"])
     .with_envs("HF_HUB_ENABLE_HF_TRANSFER=1"),

@@ -6,3 +6,5 @@ __pycache__
 .env
 .secrets
 inputs.txt
+.ruff_cache
+.pytest_cache

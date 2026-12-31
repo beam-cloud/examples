@@ -1,463 +1,263 @@
-import subprocess
-import pytest
+import ast
+import json
 import os
 import re
-import json
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
+from typing import LiteralString
+from unittest import SkipTest
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+
 import requests
-import backoff
 
-WORKSPACE_ID = os.getenv("BEAM_WORKSPACE_ID")
-AUTH_TOKEN = os.getenv("BEAM_AUTH_TOKEN")
-GATEWAY_HOST = os.getenv("BEAM_GATEWAY_HOST", "app.beam.cloud")
-API_HOST = os.getenv("BEAM_API_HOST", "api.beam.cloud")
-
-curl_pattern = r"(curl -X POST.+\n(\s*-H .+\n)*\s*-d \'{.*?}\')"
+EXAMPLES = Path(__file__).resolve().parents[1]
+GATEWAY_HOST = os.getenv("BEAM_GATEWAY_HOST", "app.stage.beam.cloud")
+API_HOST = os.getenv("BEAM_API_HOST", "api.stage.beam.cloud")
+_task_ids: ContextVar[list[str] | None] = ContextVar("task_ids", default=None)
 
 
-def parse_curl(curl_command):
-    # Parse the URL
-    url_match = re.search(r"'(https?://[^']+)'", curl_command)
-    if not url_match:
-        raise ValueError("URL not found in curl command")
-    url = url_match.group(1)
-
-    headers = {}
-    header_matches = re.finditer(r"-H '([^:]+): ([^']+)'", curl_command)
-    for match in header_matches:
-        headers[match.group(1)] = match.group(2)
-
-    data_match = re.search(r"-d '(\{.*\})'", curl_command)
-    data = json.loads(data_match.group(1)) if data_match else None
-    
-    method = "POST" if "-X POST" in curl_command else "GET"
-
-    req = requests.Request(method, url, headers=headers, json=data)
-    prepared_req = req.prepare()
-
-    return prepared_req
+class _Failure(RuntimeError):
+    """A runner-authored diagnostic safe for Slack."""
 
 
-def delete_deployments(deployment_name):
-    res = requests.get(
-        f"https://{GATEWAY_HOST}/api/v1/deployment/{WORKSPACE_ID}?name={deployment_name}&limit={100}",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + AUTH_TOKEN,
-        },
+def _check(condition, message: LiteralString):
+    # Always run the check, even with -O. Never include the actual response.
+    if not condition:
+        raise _Failure(message)
+
+
+def describe_failure(exc: Exception) -> str:
+    """Keep arbitrary exception text, URLs and subprocess output out of reports."""
+    if isinstance(exc, _Failure):
+        return str(exc)
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "Example or deployment timed out after 10 minutes"
+    if isinstance(exc, (requests.Timeout, TimeoutError)):
+        return "Timed out waiting for a response"
+    if isinstance(exc, (json.JSONDecodeError, requests.exceptions.JSONDecodeError)):
+        return "Expected a JSON response"
+    if isinstance(exc, requests.ConnectionError):
+        return "Could not connect to the staging service"
+    if isinstance(exc, requests.RequestException):
+        code = getattr(exc.response, "status_code", None)
+        return f"HTTP {code}" if type(code) is int and 100 <= code <= 599 else "HTTP request failed"
+    if isinstance(exc, KeyError):
+        return "Missing required configuration or response field"
+    if isinstance(exc, AssertionError):
+        return "Example output did not match expectations"
+    if type(exc) in (ValueError, TypeError, RuntimeError, FileNotFoundError):
+        return f"Unexpected {type(exc).__name__} while running the example"
+    return "Unexpected runner error"
+
+
+@contextmanager
+def capture_tasks():
+    """Collect only the task IDs returned by this test, including mapped calls."""
+    ids = []
+    token = _task_ids.set(ids)
+    try:
+        yield ids
+    finally:
+        _task_ids.reset(token)
+
+
+def _record_task(value):
+    ids = _task_ids.get()
+    if ids is None or not isinstance(value, str):
+        return
+    try:
+        task_id = str(UUID(value))
+    except ValueError:
+        return
+    if task_id not in ids:
+        ids.append(task_id)
+
+
+def _run(directory, *args):
+    # The scheduled container runs the worker SDK. Its children are SDK clients.
+    env = os.environ.copy()
+    for key in ("CONTAINER_ID", "BETA9_IMPORTING_USER_CODE", "SLACK_WEBHOOK_URL", "BETA9_VERBOSE"):
+        env.pop(key, None)
+    # The SDK writes a completion line to stderr for each remote function.
+    if _task_ids.get() is not None and args == ("app.py",):
+        env["BETA9_VERBOSE"] = "1"
+    env.update(
+        PYTHONPATH="/opt/integration-client",
+        CONFIG_PATH="/tmp/integration-test-config.ini",
+        BETA9_TOKEN=env.pop("BEAM_AUTH_TOKEN"),
+        BETA9_GATEWAY_HOST="gateway.stage.beam.cloud",
+        BETA9_GATEWAY_PORT="443",
+        BETA9_API_URL=f"https://{GATEWAY_HOST}",
     )
+    result = subprocess.run(
+        [sys.executable, *args],
+        cwd=EXAMPLES / directory,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    if "BETA9_VERBOSE" in env:
+        for task_id in re.findall(r"Function complete: ([\da-fA-F-]{36})\b", result.stderr):
+            _record_task(task_id)
+    if result.returncode:
+        step = "Deployment" if "deploy" in args else "Example"
+        reasons = {
+            "ModuleNotFoundError": "missing dependency",
+            "NoCapacityError": "no compute capacity",
+            "RemoteExecutionError": "remote execution failed",
+            "TimeoutError": "timed out",
+            "PermissionError": "permission denied",
+            "ConnectionError": "connection failed",
+        }
+        detail = next((f" · {v}" for k, v in reasons.items() if k in result.stderr), "")
+        raise _Failure(f"{step} failed (exit {result.returncode}){detail}")
+    return result.stdout
 
-    res = json.loads(res.text)
-    if res:
-        for d in res:
-            d_id = d["external_id"]
-            requests.delete(
-                f"https://{GATEWAY_HOST}/api/v1/deployment/{WORKSPACE_ID}/{d_id}",
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": "Bearer " + AUTH_TOKEN,
-                },
-            )
 
-def prepare_app_path(directory):
-    file_name = "app.py"
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    parent_dir = os.path.dirname(current_dir)
-    app_path = os.path.join(parent_dir, directory, file_name)
-    os.chdir(os.path.dirname(app_path))
-    test_name = os.path.join(directory, file_name).replace("\\", "/")
-    return test_name, app_path, current_dir
+def _headers():
+    return {"Authorization": f"Bearer {os.environ['BEAM_AUTH_TOKEN']}"}
+
+
+@contextmanager
+def _deployment(directory, handler):
+    workspace = os.environ["BEAM_WORKSPACE_ID"]
+    name = f"it-{directory.replace('_', '-')}-{uuid4().hex[:10]}"
+    output = _run(directory, "-m", "beta9", "deploy", f"app.py:{handler}", "--name", name, "--json")
+    deployment = json.loads(output)
+    _check(deployment["deployment_name"] == name, "Unexpected deployment name")
+    deployment_id = UUID(deployment["deployment_id"])
+    try:
+        url = deployment["invoke_url"]
+        target = urlsplit(url)
+        if target.scheme != "https" or target.hostname != GATEWAY_HOST:
+            raise _Failure("Unexpected invocation host")
+        yield url
+    finally:
+        # Only delete the deployment returned by this call, even on a failed assertion.
+        response = requests.delete(
+            f"https://{GATEWAY_HOST}/api/v1/deployment/{workspace}/{deployment_id}",
+            headers=_headers(),
+            timeout=(10, 30),
+        )
+        response.raise_for_status()
+
+
+def _invoke(url, **payload):
+    response = requests.post(
+        url, headers=_headers(), json=payload, timeout=(10, 300), allow_redirects=False
+    )
+    _record_task(response.headers.get("X-Task-Id"))
+    if response.status_code != 200:
+        raise requests.HTTPError(response=response)
+    return response.json()
+
 
 def test_quickstart():
-    dir_name = "quickstart"
-    test_name, _, current_dir = prepare_app_path(dir_name)
-    deployment_name = test_name.split("/")[-1]
-
-    try:
-        command = [
-            "beam",
-            "deploy",
-            "app.py:predict",
-            "--name",
-            deployment_name,
-        ]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert "Deployed" in result.stdout, f"{test_name} failed to deploy"
-
-        match = re.search(curl_pattern, result.stdout, re.DOTALL)
-        assert match is not None, f"{test_name} no curl command found"
-        r = parse_curl(match.group(0))
-        
-        with requests.Session() as session:
-            response = session.send(r)
-            assert (
-                response.status_code == 200
-            ), f"{test_name} request to endpoint failed with status code: {response.status_code}"
-            assert "result" in response.text, f"{test_name} unexpected response"
-    finally:
-        delete_deployments(deployment_name)
-        os.chdir(current_dir)
+    with _deployment("quickstart", "predict") as url:
+        _check(_invoke(url)["result"] == 256**2, "Quickstart did not return 256 squared")
 
 
 def test_custom_image():
-    dir_name = "custom_images"
-    test_name, _, current_dir = prepare_app_path(dir_name)
-    deployment_name = test_name.split("/")[-1]
-
-    try:
-        command = [
-            "beam",
-            "deploy",
-            "app.py:handler",
-            "--name",
-            deployment_name,
-        ]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert "Deployed" in result.stdout, f"{test_name} failed to deploy"
-        curl_pattern = r"(curl -X POST.+\n(\s*-H .+\n)*\s*-d \'{.*?}\')"
-
-        # get the curl command and invoke it
-        match = re.search(curl_pattern, result.stdout, re.DOTALL)
-        assert match is not None, f"{test_name} no curl command found"
-        r = parse_curl(match.group(0))
-        with requests.Session() as session:
-            response = session.send(r)
-            assert (
-                response.status_code == 200
-            ), f"{test_name} request to endpoint failed with status code: {response.status_code}"
-            assert "torch_version" in response.text, f"{test_name} torch not found in output"
-
-    finally:
-        delete_deployments(deployment_name)
-        os.chdir(current_dir)
+    with _deployment("custom_images", "handler") as url:
+        _check(_invoke(url)["torch_version"], "Custom image reported no PyTorch version")
 
 
 def test_gpu_acceleration():
-    test_name, _, current_dir = prepare_app_path("gpu_acceleration")
-    deployment_name = test_name.split("/")[-1]
-
-    try:
-        command = [
-            "beam",
-            "deploy",
-            "app.py:handler",
-            "--name",
-            deployment_name,
-        ]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert "Deployed" in result.stdout, f"{test_name} failed to deploy"
-        curl_pattern = r"(curl -X POST.+\n(\s*-H .+\n)*\s*-d \'{.*?}\')"
-
-        # get the curl command and invoke it
-        match = re.search(curl_pattern, result.stdout, re.DOTALL)
-        assert match is not None, f"{test_name} no curl command found"
-        r = parse_curl(match.group(0))
-        with requests.Session() as session:
-            response = session.send(r)
-            assert (
-                response.status_code == 200
-            ), f"{test_name} request to endpoint failed with status code: {response.status_code}"
-            assert (
-                "This container has a GPU attached" in response.text
-            ), f"{test_name} GPU not found in output"
-
-    finally:
-        delete_deployments(deployment_name)
-        os.chdir(current_dir)
+    if os.getenv("RUN_GPU_TESTS") != "1":
+        raise SkipTest("No GPUs in staging")
+    with _deployment("gpu_acceleration", "handler") as url:
+        _check("This container has a GPU attached" in _invoke(url), "No GPU detected")
 
 
 def test_using_secrets():
-    test_name, app_path, current_dir = prepare_app_path("secrets")
-
-    try:
-        result = subprocess.run(["python", app_path], capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert (
-            "Function complete" in result.stdout
-        ), f"{test_name} function did not complete"
-        assert "secret" in result.stdout, f"{test_name} no sum in output"
-
-    finally:
-        os.chdir(current_dir)
+    _check("Secret loaded" in _run("secrets", "app.py"), "Secret injection was not confirmed")
 
 
 def test_creating_endpoint():
-    test_name, _, current_dir = prepare_app_path("endpoints")
-    deployment_name = test_name.split("/")[-1]
-
-    try:
-        command = [
-            "beam",
-            "deploy",
-            "app.py:multiply",
-            "--name",
-            deployment_name,
-        ]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert "Deployed" in result.stdout, f"{test_name} failed to deploy"
-        curl_pattern = r"(curl -X POST.+\n(\s*-H .+\n)*\s*-d \'{.*?}\')"
-
-        # get the curl command and invoke it
-        match = re.search(curl_pattern, result.stdout, re.DOTALL)
-        assert match is not None, f"{test_name} no curl command found"
-        r = parse_curl(match.group(0))
-        with requests.Session() as session:
-            r.prepare_body(json={"x": 2}, files=None, data=None)
-            response = session.send(r)
-            assert (
-                response.status_code == 200
-            ), f"{test_name} request to endpoint failed with status code: {response.status_code}"
-            assert "result" in response.text, f"{test_name} result not found in output"
-
-    finally:
-        delete_deployments(deployment_name)
-        os.chdir(current_dir)
+    with _deployment("endpoints", "multiply") as url:
+        _check(_invoke(url, x=2)["result"] == 4, "Endpoint did not double its input")
 
 
 def test_keep_warm():
-    test_name, _, current_dir = prepare_app_path("keep_warm")
-    deployment_name = test_name.split("/")[-1]
-
-    try:
-        command = [
-            "beam",
-            "deploy",
-            "app.py:handler",
-            "--name",
-            deployment_name,
-        ]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert "Deployed" in result.stdout, f"{test_name} failed to deploy"
-        curl_pattern = r"(curl -X POST.+\n(\s*-H .+\n)*\s*-d \'{.*?}\')"
-
-        # get the curl command and invoke it
-        match = re.search(curl_pattern, result.stdout, re.DOTALL)
-        assert match is not None, f"{test_name} no curl command found"
-        r = parse_curl(match.group(0))
-        with requests.Session() as session:
-            response = session.send(r)
-            assert (
-                response.status_code == 200
-            ), f"{test_name} request to endpoint failed with status code: {response.status_code}"
-            assert "warm" in response.text, f"{test_name} warm not found in output"
-
-    finally:
-        delete_deployments(deployment_name)
-        os.chdir(current_dir)
+    with _deployment("keep_warm", "handler") as url:
+        _check(_invoke(url) == "warm", "Endpoint did not return the warm marker")
 
 
 def test_preload_models():
-    test_name, _, current_dir = prepare_app_path("preload_models")
-    deployment_name = test_name.split("/")[-1]
-
-    try:
-        command = [
-            "beam",
-            "deploy",
-            "app.py:predict",
-            "--name",
-            deployment_name,
-        ]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert "Deployed" in result.stdout, f"{test_name} failed to deploy"
-        curl_pattern = r"(curl -X POST.+\n(\s*-H .+\n)*\s*-d \'{.*?}\')"
-
-        # get the curl command and invoke it
-        match = re.search(curl_pattern, result.stdout, re.DOTALL)
-        assert match is not None, f"{test_name} no curl command found"
-        r = parse_curl(match.group(0))
-        
-        retries = 0
-        while True:
-            try:
-                with requests.Session() as session:
-                    r.prepare_body(data=json.dumps({"prompt": "Hello, world!"}), files=None)
-                    response = session.send(r, timeout=None)
-                    assert (
-                        response.status_code == 200
-                    ), f"{test_name} request to endpoint failed with status code: {response.status_code} and response: {response.text}"
-                    assert (
-                        "prediction" in response.text
-                    ), f"{test_name} prediction not found in output"
-                    return
-            except BaseException as e:
-                retries += 1
-                if retries > 3:
-                    raise e
-
-    finally:
-        delete_deployments(deployment_name)
-        os.chdir(current_dir)
+    with _deployment("preload_models", "predict") as url:
+        _check(_invoke(url, prompt="Hello, world!")["prediction"], "Model returned no prediction")
 
 
 def test_task_queue():
-    test_name, _, current_dir = prepare_app_path("task_queues")
-    deployment_name = test_name.split("/")[-1]
-
-    try:
-        command = [
-            "beam",
-            "deploy",
-            "app.py:multiply",
-            "--name",
-            deployment_name,
-        ]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert "Deployed" in result.stdout, f"{test_name} failed to deploy"
-        curl_pattern = r"(curl -X POST.+\n(\s*-H .+\n)*\s*-d \'{.*?}\')"
-
-        # get the curl command and invoke it
-        match = re.search(curl_pattern, result.stdout, re.DOTALL)
-        assert match is not None, f"{test_name} no curl command found"
-        r = parse_curl(match.group(0))
-        with requests.Session() as session:
-            r.prepare_body(json={"x": 2}, files=None, data=None)
-            response = session.send(r)
-            assert (
-                response.status_code == 200
-            ), f"{test_name} request to endpoint failed with status code: {response.status_code}"
-            res = json.loads(response.text)
-            assert (
-                res["task_id"] is not None
-            ), f"{test_name} did not get task id in response"
-
-
-            @backoff.on_predicate(backoff.expo, predicate=lambda x: x['status'] in ["PENDING", "RUNNING", "COMPLETED"] , max_tries=10)
-            def get_task_status(task_id, auth_token):
-                response = requests.get(
-                    f"https://{API_HOST}/v2/task/{task_id}/",
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {auth_token}",
-                    },
-                )
-                response.raise_for_status()
-                return json.loads(response.text)
-
-            try:
-                res = get_task_status(res['task_id'], AUTH_TOKEN)
-                assert res["status"] == "COMPLETE", f"{test_name} task did not complete successfully"
-            except requests.exceptions.RequestException as e:
-                assert False, f"{test_name} request to get task status failed: {str(e)}"
-
-    finally:
-        delete_deployments(deployment_name)
-        os.chdir(current_dir)
+    with _deployment("task_queues", "multiply") as url:
+        task_id = _invoke(url, x=2).get("task_id")
+        _check(isinstance(task_id, str) and task_id, "Queue did not return a task ID")
+        try:
+            task_id = str(UUID(task_id))
+        except ValueError:
+            raise _Failure("Queue returned an invalid task ID") from None
+        _record_task(task_id)
+        deadline = time.monotonic() + 300
+        while True:
+            response = requests.get(
+                f"https://{API_HOST}/v2/task/{task_id}/", headers=_headers(), timeout=(10, 30)
+            )
+            response.raise_for_status()
+            status = response.json()["status"]
+            if status == "COMPLETE":
+                return
+            if status in ("ERROR", "CANCELLED", "EXPIRED", "TIMEOUT"):
+                raise _Failure(f"Queued task ended with status {status}")
+            _check(status in ("PENDING", "RUNNING", "RETRY"), "Unexpected queue task status")
+            if time.monotonic() >= deadline:
+                raise _Failure("Queued task did not complete within 5 minutes")
+            time.sleep(5)
 
 
 def test_task_callbacks():
-    test_name, app_path, current_dir = prepare_app_path("callbacks")
-
-    try:
-        command = ["python", app_path]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert (
-            "Function complete" in result.stdout
-        ), f"{test_name} function did not complete"
-        assert (
-            "Sending data to callback" in result.stdout
-        ), f"{test_name} failed to send data to callback"
-        assert (
-            "Callback request took" in result.stdout
-        ), f"{test_name} callback was not successful"
-
-    finally:
-        os.chdir(current_dir)
+    output = _run("callbacks", "app.py")
+    _check("Received the expected task result" in output, "Callback delivery failed")
 
 
 def test_running_functions():
-    test_name, app_path, current_dir = prepare_app_path("functions")
-
-    try:
-        command = ["python", app_path]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert (
-            "Function complete" in result.stdout
-        ), f"{test_name} function did not complete"
-        assert "{'sum': 285}" in result.stdout, f"{test_name} sum not found in output"
-        assert "{'sum': 14}" in result.stdout, f"{test_name} sum not found in output"
-
-    finally:
-        os.chdir(current_dir)
+    output = _run("functions", "app.py")
+    _check("{'sum': 285}" in output, "Function output missing expected sum of 285")
+    _check("{'sum': 14}" in output, "Mapped output missing expected sum of 14")
 
 
 def test_scaling_out():
-    test_name, app_path, current_dir = prepare_app_path("scaling_out")
-
-    try:
-        command = ["python", app_path]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert (
-            "Function complete" in result.stdout
-        ), f"{test_name} function did not complete"
-        assert "result" in result.stdout, f"{test_name} result not found in output"
-
-    finally:
-        os.chdir(current_dir)
+    output = _run("scaling_out", "app.py")
+    # map yields in completion order and substitutes None for failed calls.
+    result = next((line for line in output.splitlines() if line.startswith("result ")), "")
+    _check(result, "Mapped functions returned no results")
+    squares = ast.literal_eval(result.removeprefix("result "))
+    _check(None not in squares, "At least one mapped function failed")
+    _check(sorted(squares) == [i**2 for i in range(10)], "Expected squares of 0 through 9")
 
 
 def test_sharing_state():
-    test_name, app_path, current_dir = prepare_app_path("sharing_state")
-
-    try:
-        command = ["python", app_path]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert (
-            "Function complete" in result.stdout
-        ), f"{test_name} function did not complete"
-        assert "eli" in result.stdout, f"{test_name} local pop not found in output"
-        assert "daniel" in result.stdout, f"{test_name} remote pop not found in output"
-
-    finally:
-        os.chdir(current_dir)
+    output = _run("sharing_state", "app.py")
+    _check("eli" in output.splitlines(), "Local queue read failed")
+    _check("daniel" in output.splitlines(), "Remote queue read failed")
 
 
 def test_volume_use():
-    test_name, app_path, current_dir = prepare_app_path("volumes")
-
-    try:
-        command = ["python", app_path]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert (
-            "Function complete" in result.stdout
-        ), f"{test_name} function did not complete"
-        assert (
-            "On the volume!" in result.stdout
-        ), f"{test_name} On the volume not found in output"
-
-    finally:
-        os.chdir(current_dir)
+    _check("On the volume!" in _run("volumes", "app.py"), "Volume read did not match write")
 
 
 def test_outputs():
-    test_name, app_path, current_dir = prepare_app_path("outputs")
-
-    try:
-        command = ["python", app_path]
-        result = subprocess.run(command, capture_output=True, text=True)
-        assert result.returncode == 0, f"{test_name} failed with error: {result.stderr}"
-        assert (
-            "Function complete" in result.stdout
-        ), f"{test_name} function did not complete"
-        assert "Output ID" in result.stdout, f"{test_name} failed to find output ID"
-        assert (
-            "Output Exists: True" in result.stdout
-        ), f"{test_name} failed to confirm output exists"
-
-    finally:
-        os.chdir(current_dir)
+    output = _run("outputs", "app.py")
+    _check("Output ID:" in output, "Missing saved output ID")
+    _check("Output Exists: True" in output, "Saved output could not be found")
 
 
 if __name__ == "__main__":
-    pytest.main([__file__])
+    import pytest
+
+    sys.exit(pytest.main([__file__]))

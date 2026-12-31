@@ -7,7 +7,7 @@ readme = "README.md"
 
 [tool.poetry.dependencies]
 python = "^3.12"
-beam-client = "^0.2.74"
+beam-client = "^0.2.246"
 pytest = "^8.3.2"
 numpy = "^2.0.1"
 transformers = "^4.43.3"

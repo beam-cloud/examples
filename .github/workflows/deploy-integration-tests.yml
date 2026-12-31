@@ -33,6 +33,9 @@ jobs:
           poetry export --without-hashes --format=requirements.txt > requirements.txt
           pip install -r requirements.txt
 
+      - name: Test timing collection and Slack reports
+        run: python -B -m unittest discover -s tests -t . -p 'test_*.py'
+
       - name: Deploy
         env:
           BETA9_GATEWAY_HOST: gateway.stage.beam.cloud
